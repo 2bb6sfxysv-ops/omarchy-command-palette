@@ -487,6 +487,47 @@ Item {
     if (root.opened) root.rebuildDisplay()
   }
 
+  readonly property int providerTimeoutMs: 8000
+  readonly property int guardTimeoutMs: 10000
+  readonly property int keybindingsTimeoutMs: 5000
+  readonly property int runnerMaxOutputBytes: 512 * 1024
+
+  function utf8ByteLength(value) {
+    var s = String(value || "")
+    var n = 0
+    for (var i = 0; i < s.length; i++) {
+      var code = s.charCodeAt(i)
+      if (code < 0x80) n += 1
+      else if (code < 0x800) n += 2
+      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+        n += 4
+        i += 1
+      } else n += 3
+    }
+    return n
+  }
+
+  function boundedBashCommand(timeoutSeconds, script) {
+    var cap = root.runnerMaxOutputBytes + 2
+    return [
+      "timeout", "--kill-after=1s", timeoutSeconds + "s",
+      "bash", "-c",
+      "set -o pipefail; bash -lc \"$1\" | head -c " + cap,
+      "_",
+      String(script || "")
+    ]
+  }
+
+  function boundedExecCommand(timeoutSeconds, argv) {
+    var cap = root.runnerMaxOutputBytes + 2
+    return [
+      "timeout", "--kill-after=1s", timeoutSeconds + "s",
+      "bash", "-c",
+      "set -o pipefail; \"$@\" | head -c " + cap,
+      "_"
+    ].concat(argv)
+  }
+
   function startProviderForMenu(id) {
     var entry = root.item(id)
     if (!entry || !entry.provider || root.providersLoaded[id]) return
@@ -503,7 +544,12 @@ Item {
     providerProc.providerKey = entry.provider
     providerProc.revision = root.providerRevision
     providerProc.collected = ""
-    providerProc.command = ["bash", "-lc", spec.script]
+    providerProc.outputBytes = 0
+    providerProc.overflowed = false
+    providerProc.aborted = false
+    providerProc.activeRun = true
+    providerProc.command = root.boundedBashCommand(Math.ceil(root.providerTimeoutMs / 1000), spec.script)
+    providerTimer.restart()
     providerProc.running = true
   }
 
@@ -1163,13 +1209,21 @@ Item {
   }
 
   function refreshKeybindings() {
-    if (keybindingsProc.running) {
+    if (keybindingsProc.running || keybindingsProc.activeRun) {
       root.keybindingsRefreshPending = true
       return
     }
     root.keybindingsRefreshPending = false
     keybindingsProc.collected = ""
-    keybindingsProc.command = ["omarchy-menu-keybindings", "--records"]
+    keybindingsProc.outputBytes = 0
+    keybindingsProc.overflowed = false
+    keybindingsProc.aborted = false
+    keybindingsProc.activeRun = true
+    keybindingsProc.command = root.boundedExecCommand(
+      Math.ceil(root.keybindingsTimeoutMs / 1000),
+      ["omarchy-menu-keybindings", "--records"]
+    )
+    keybindingsTimer.restart()
     keybindingsProc.running = true
   }
 
@@ -1244,21 +1298,65 @@ Item {
     root.selectedIndex = index
   }
 
+  Timer {
+    id: providerTimer
+    interval: root.providerTimeoutMs + 500
+    repeat: false
+    onTriggered: providerProc.abortRun()
+  }
+
   Process {
     id: providerProc
     property string menuId: ""
     property string providerKey: ""
     property string collected: ""
+    property int outputBytes: 0
     property int revision: 0
-    stdout: SplitParser {
-      onRead: function(data) { providerProc.collected += data + "\n" }
+    property bool overflowed: false
+    property bool aborted: false
+    property bool activeRun: false
+
+    function abortRun() {
+      if (!activeRun) return
+      aborted = true
+      collected = ""
+      providerTimer.stop()
+      running = false
+      Qt.callLater(function() { providerProc.finishRun(-1, -1) })
     }
-    onExited: {
-      if (providerProc.revision === root.providerRevision) {
-        root.mergeProviderRows(providerProc.collected, providerProc.menuId, providerProc.providerKey)
+
+    function finishRun(exitCode, exitStatus) {
+      if (!activeRun) return
+      activeRun = false
+      providerTimer.stop()
+      var ok = !aborted && !overflowed && exitCode === 0 && exitStatus === 0
+      var data = ok ? collected : ""
+      var runMenuId = menuId
+      var runProviderKey = providerKey
+      var runRevision = revision
+      collected = ""
+      outputBytes = 0
+      if (ok && runRevision === root.providerRevision) {
+        root.mergeProviderRows(data, runMenuId, runProviderKey)
         if (root.opened && root.filterText.trim()) root.loadProvidersForSearch()
       }
-      root.startNextProvider()
+      Qt.callLater(function() { root.startNextProvider() })
+    }
+
+    stdout: SplitParser {
+      onRead: function(data) {
+        if (!providerProc.activeRun || providerProc.aborted || providerProc.overflowed) return
+        providerProc.outputBytes += root.utf8ByteLength(data) + 1
+        if (providerProc.outputBytes > root.runnerMaxOutputBytes) {
+          providerProc.overflowed = true
+          providerProc.abortRun()
+          return
+        }
+        providerProc.collected += data + "\n"
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      providerProc.finishRun(exitCode, exitStatus)
     }
   }
 
@@ -1330,19 +1428,43 @@ Item {
     }
   }
 
+  Timer {
+    id: keybindingsTimer
+    interval: root.keybindingsTimeoutMs + 500
+    repeat: false
+    onTriggered: keybindingsProc.abortRun()
+  }
+
   Process {
     id: keybindingsProc
     property string collected: ""
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: keybindingsProc.collected = text
+    property int outputBytes: 0
+    property bool overflowed: false
+    property bool aborted: false
+    property bool activeRun: false
+
+    function abortRun() {
+      if (!activeRun) return
+      aborted = true
+      collected = ""
+      keybindingsTimer.stop()
+      running = false
+      Qt.callLater(function() { keybindingsProc.finishRun(-1, -1) })
     }
-    onExited: function(exitCode, exitStatus) {
-      if (exitCode === 0 && exitStatus === 0 && keybindingsProc.collected.length > 0) {
+
+    function finishRun(exitCode, exitStatus) {
+      if (!activeRun) return
+      activeRun = false
+      keybindingsTimer.stop()
+      var ok = !aborted && !overflowed && exitCode === 0 && exitStatus === 0
+      var data = ok ? collected : ""
+      collected = ""
+      outputBytes = 0
+      if (ok && data.length > 0) {
         var firstLoad = !root.keybindingsLoaded
-        if (keybindingsProc.collected !== root.keybindingsRaw) {
-          var parsed = MenuModel.parseKeybindingsRecords(keybindingsProc.collected)
-          root.keybindingsRaw = keybindingsProc.collected
+        if (data !== root.keybindingsRaw) {
+          var parsed = MenuModel.parseKeybindingsRecords(data)
+          root.keybindingsRaw = data
           root.keybindingsEntries = parsed.entries
           root.keybindingsOptions = parsed.options
           root.shortcutMap = MenuModel.buildShortcutMap(parsed.entries)
@@ -1362,6 +1484,22 @@ Item {
         }
       }
       if (root.keybindingsRefreshPending) Qt.callLater(function() { root.refreshKeybindings() })
+    }
+
+    stdout: SplitParser {
+      onRead: function(data) {
+        if (!keybindingsProc.activeRun || keybindingsProc.aborted || keybindingsProc.overflowed) return
+        keybindingsProc.outputBytes += root.utf8ByteLength(data) + 1
+        if (keybindingsProc.outputBytes > root.runnerMaxOutputBytes) {
+          keybindingsProc.overflowed = true
+          keybindingsProc.abortRun()
+          return
+        }
+        keybindingsProc.collected += data + "\n"
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      keybindingsProc.finishRun(exitCode, exitStatus)
     }
   }
 
@@ -1460,7 +1598,7 @@ Item {
   property bool guardsPending: false
 
   function evaluateGuards() {
-    if (guardProc.running) {
+    if (guardProc.running || guardProc.activeRun) {
       root.guardsPending = true
       return
     }
@@ -1474,18 +1612,48 @@ Item {
       return
     }
     guardProc.collected = ""
-    guardProc.command = ["bash", "-lc", script]
+    guardProc.outputBytes = 0
+    guardProc.overflowed = false
+    guardProc.aborted = false
+    guardProc.activeRun = true
+    guardProc.command = root.boundedBashCommand(Math.ceil(root.guardTimeoutMs / 1000), script)
+    guardTimer.restart()
     guardProc.running = true
+  }
+
+  Timer {
+    id: guardTimer
+    interval: root.guardTimeoutMs + 500
+    repeat: false
+    onTriggered: guardProc.abortRun()
   }
 
   Process {
     id: guardProc
     property string collected: ""
-    stdout: SplitParser {
-      onRead: function(data) { guardProc.collected += data + "\n" }
+    property int outputBytes: 0
+    property bool overflowed: false
+    property bool aborted: false
+    property bool activeRun: false
+
+    function abortRun() {
+      if (!activeRun) return
+      aborted = true
+      collected = ""
+      guardTimer.stop()
+      running = false
+      Qt.callLater(function() { guardProc.finishRun(-1, -1) })
     }
-    onExited: function(exitCode, exitStatus) {
-      if (exitCode !== 0 || exitStatus !== 0) {
+
+    function finishRun(exitCode, exitStatus) {
+      if (!activeRun) return
+      activeRun = false
+      guardTimer.stop()
+      var ok = !aborted && !overflowed && exitCode === 0 && exitStatus === 0
+      var data = ok ? collected : ""
+      collected = ""
+      outputBytes = 0
+      if (!ok) {
         if (root.guardsPending) Qt.callLater(function() { root.evaluateGuards() })
         return
       }
@@ -1493,7 +1661,7 @@ Item {
       var nextWhen = ({})
       var nextChecked = ({})
       var nextDisabled = ({})
-      var lines = guardProc.collected.split("\n")
+      var lines = data.split("\n")
       for (var i = 0; i < lines.length; i++) {
         var line = lines[i].trim()
         if (!line) continue
@@ -1515,6 +1683,22 @@ Item {
       root.paletteTabs = root.computePaletteTabs()
       if (root.opened) root.rebuildDisplay()
       if (root.guardsPending) Qt.callLater(function() { root.evaluateGuards() })
+    }
+
+    stdout: SplitParser {
+      onRead: function(data) {
+        if (!guardProc.activeRun || guardProc.aborted || guardProc.overflowed) return
+        guardProc.outputBytes += root.utf8ByteLength(data) + 1
+        if (guardProc.outputBytes > root.runnerMaxOutputBytes) {
+          guardProc.overflowed = true
+          guardProc.abortRun()
+          return
+        }
+        guardProc.collected += data + "\n"
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      guardProc.finishRun(exitCode, exitStatus)
     }
   }
 

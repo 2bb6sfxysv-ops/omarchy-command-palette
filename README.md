@@ -74,4 +74,8 @@ Based on the built-in Omarchy menu plugin (`omarchy.menu`), copyright David Hein
 
 ## Security Note
 
-Like all Omarchy shell plugins, this plugin runs as unsandboxed QML/JavaScript inside `omarchy-shell`. Review the source before installing. The inline calculator uses a pure recursive-descent parser (no `eval()` or `Function()`). Shell commands are only executed when you explicitly type a `>` prefix and press `Enter` or `Alt+Enter`.
+Like all Omarchy shell plugins, this plugin runs as unsandboxed QML/JavaScript inside `omarchy-shell`. Review the source before installing.
+
+- **Automatic checks on open/reload:** Opening the palette (or reloading menu sources) automatically runs the configured menu guard expressions (`when:`, `checked:`, `disabled:`) and requested submenu providers (apps, fonts, power profiles, kernels, snapshots, languages), as well as `omarchy-menu-keybindings --records` to preload shortcuts. Each subprocess runner enforces a timeout (`timeout --kill-after=1s` plus a QML safety timer) and a 512 KiB stdout limit (`head -c` plus UTF-8 byte tracking), terminating its process group on limit overflow and discarding partial output so subsequent requests proceed cleanly.
+- **Inline calculator & quick tools:** The calculator uses a pure recursive-descent parser (no `eval()` or `Function()`).
+- **Ad-hoc shell commands (`>`):** The `>` prefix applies specifically to commands typed manually into the search bar — those execute only when you press `Enter` (floating terminal) or `Alt+Enter` (detached background).

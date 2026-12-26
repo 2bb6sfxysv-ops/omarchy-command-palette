@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.2bb6sfxysv-ops.command-palette",
   "name": "Command Palette",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "author": "2bb6sfxysv-ops",
   "description": "Drop-in Omarchy menu replacement styled as a fast, keyboard-first command palette with unified fuzzy search, category filter chips, frecency ranking, live shortcut badges, and inline quick tools.",
   "kinds": [
