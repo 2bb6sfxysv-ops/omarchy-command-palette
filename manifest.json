@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.2bb6sfxysv-ops.command-palette",
+  "name": "Command Palette",
+  "version": "2.0.0",
+  "author": "2bb6sfxysv-ops",
+  "description": "Drop-in Omarchy menu replacement styled as a fast, keyboard-first command palette with unified fuzzy search, category filter chips, frecency ranking, live shortcut badges, and inline quick tools.",
+  "kinds": [
+    "menu",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "menu": "Menu.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Command Palette",
+    "description": "Launches the Omarchy Command Palette",
+    "category": "Compositor",
+    "allowMultiple": false
+  },
+  "omarchy": {
+    "clonedFrom": "omarchy.menu"
+  }
+}
